@@ -90,7 +90,7 @@ def repair_truncated_json(text: str) -> str:
 
 
 class LlamaCppBackend:
-    def __init__(self, model_path: str | Path, n_ctx: int = 6144,
+    def __init__(self, model_path: str | Path, n_ctx: int | None = None,
                  n_threads: int | None = None, n_gpu_layers: int = 0):
         """n_threads를 주지 않으면 물리 코어 수만큼 쓴다(하이퍼스레딩까지 쓰면 2코어 노트북에서 오히려 느려짐)."""
         try:
@@ -104,8 +104,11 @@ class LlamaCppBackend:
                 raise ValueError(f"{model_path.name}: GGUF 모델 파일이 아닙니다(받다가 끊겼거나 다른 파일).")
         self.cpu = load_cpu_backend()
         self.progress = None  # 작성 중 글자 수를 알려 받을 함수(화면의 진행 표시용)
+        self.on_text = None   # 작성 중 그때까지 쓴 글을 받을 함수(장별 미리보기용)
         self.low_spec = is_low_spec()
         threads, batch_threads = thread_counts()
+        # 문맥이 길수록 메모리를 미리 많이 잡는다. 저사양 PC는 보고서 초안(1천 토큰 안팎)에 맞게 줄인다.
+        n_ctx = n_ctx or (4096 if self.low_spec else 6144)
         self._llm = Llama(model_path=_engine_path(model_path), n_ctx=n_ctx,
                           n_threads=n_threads or threads, n_threads_batch=batch_threads,
                           n_gpu_layers=n_gpu_layers, verbose=False)
@@ -129,7 +132,7 @@ class LlamaCppBackend:
         if json_schema is not None:
             # 문법 제약으로 작은 모델도 형식이 깨지지 않은 JSON을 내게 한다.
             kwargs["response_format"] = {"type": "json_object", "schema": json_schema}
-        if self.progress is None:
+        if self.progress is None and self.on_text is None:
             out = self._llm.create_chat_completion(
                 messages=messages, max_tokens=max_tokens, temperature=temperature, **kwargs)
             return clean_output(out["choices"][0]["message"]["content"])
@@ -140,7 +143,10 @@ class LlamaCppBackend:
             piece = chunk["choices"][0]["delta"].get("content")
             if piece:
                 parts.append(piece)
-                self.progress(sum(len(p) for p in parts))
+                if self.progress:
+                    self.progress(sum(len(p) for p in parts))
+                if self.on_text:
+                    self.on_text(_THINK.sub("", "".join(parts)).lstrip())
         return clean_output("".join(parts))
 
 
@@ -274,12 +280,17 @@ class ScriptedBackend:
         self.calls: list[list[Message]] = []
 
     progress = None
+    on_text = None
 
     def chat(self, messages, *, json_schema=None, max_tokens=1024, temperature=0.3):
         self.calls.append(messages)
         out = self.responses.pop(0)
         if self.progress:
             self.progress(len(out))
+        if self.on_text:
+            for i in range(1, len(out) + 1):
+                if out[i - 1] == "\n":
+                    self.on_text(out[:i])
         return out
 
 

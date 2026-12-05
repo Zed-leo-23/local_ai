@@ -199,10 +199,11 @@ class WriterTest(unittest.TestCase):
                   "attachments": ["교육 계획서"]}
         backend = ScriptedBackend("```json\n" + json.dumps(answer, ensure_ascii=False) + "\n```")
         doc, result = writer.draft(backend, "작년처럼 교육 계획", references=[("작년.txt", "대상 30명")])
-        self.assertIn("  가. 일정: 2027. 3. 2.", result.text)
+        # 참고 문서에 없는 날짜는 AI가 지어낸 것이므로 ○○으로 비우고 알린다.
+        self.assertIn("  가. 일정: ○○", result.text)
+        self.assertIn("  나. 대상: 30명", result.text)
         self.assertTrue(result.text.endswith("붙임  교육 계획서 1부.  끝."))
-        # 2027과 3, 2는 참고 문서에 없으므로 확인 경고가 나야 한다.
-        self.assertTrue(any("원문에 없던 숫자" in w for w in result.warnings))
+        self.assertTrue(any("○○으로 비웠습니다" in w and "2027. 3. 2." in w for w in result.warnings))
 
     def test_unknown_tone(self):
         with self.assertRaises(ValueError):
@@ -471,24 +472,62 @@ class CompactReportTest(unittest.TestCase):
 
 
 class ReportDraftTest(unittest.TestCase):
-    def test_draft_report_uses_knowledge(self):
+    ANSWER = ("<think>\n\n</think>\n\n"
+              "# 추진 배경\n○ 작년 감사에서 자료 제출이 늦었다는 지적을 받음\n○ 부서별 자료 형식이 달라 정리가 늦어짐\n"
+              "# 목적\n○ 직무 역량을 향상시키고자 함\n○ 2026. 3. 3.(화)까지 대상 30명 교육을 마칠 계획임\n"
+              "# 추진 방향\n○ 예상 질의를 미리 분석함\n○ 예상 질의를 미리 분석함\n"
+              "# 세부 추진 내용\n○ 부서별 답변 자료를 작성함\n○ 예산 50,000,000원을 투입함\n"
+              "# 협조 사항\n○ 부서별 담당자를 지정함\n○ 자료를 기한 안에 제출하도록 협")
+
+    def test_skeleton_by_kind(self):
+        from gongmun_ai.report_draft import skeleton
+        rep, t = skeleton("작년 결과보고 형식으로 2026년 국정감사 수감 준비 계획 보고서 작성. 대상은 본부 및 소속기관.")
+        self.assertEqual((t.kind, rep.title), ("계획", "작년 결과보고 형식으로 2026년 국정감사 수감 준비 계획"))
+        self.assertEqual(rep.summary[2], "대상: 본부 및 소속기관")
+        self.assertEqual([s.title for s in rep.sections], ["개요", "추진 계획", "행정 사항"])
+        self.assertTrue(rep.sections[1].subs[1].table)
+        self.assertEqual(skeleton("2027년 신년 업무 정리 보고서")[1].kind, "결과")
+        self.assertEqual(skeleton("신규 직원 교육 계획")[1].kind, "행사")
+
+    def test_draft_report_fills_rule_skeleton(self):
         from gongmun_ai.learning import KnowledgeBase
-        answer = {"title": "2026년 교육 계획", "summary": ["교육 계획 보고임."],
-                  "sections": [{"title": "개요", "subs": [{
-                      "heading": "목적", "paragraphs": ["직무 역량을 향상시키고자 함"], "bullets": [], "notes": [],
-                      "table": {"title": "", "columns": ["구분", "인원"], "rows": [["간부", "30명"]]}}]}]}
         with tempfile.TemporaryDirectory() as d:
             kb = KnowledgeBase(Path(d) / "k.db")
             kb.learn_texts([("작년.txt", LearningTest.REPORT)])
-            backend = ScriptedBackend(json.dumps(answer, ensure_ascii=False))
-            rep, result = writer.draft_report(backend, "국정감사 준비 교육 보고서 (대상 30명)", kb=kb)
+            backend = ScriptedBackend(self.ANSWER)
+            backend.low_spec = True
+            partials = []
+            rep, result = writer.draft_report(backend, "국정감사 수감 준비 계획 보고서 (대상 30명), 2026. 3. 3.까지",
+                                              kb=kb, on_partial=partials.append)
             kb.close()
-        system, user = backend.calls[0][0]["content"], backend.calls[0][1]["content"]
-        self.assertIn("추진 배경", system)          # 배운 소제목
+        user = backend.calls[0][1]["content"]
         self.assertIn("학습한 문서: 작년.txt", user)  # 찾은 관련 문단
-        self.assertEqual(rep.sections[0].subs[0].paragraphs, ["직무 역량을 향상하고자 함"])  # 교정 반영
-        self.assertIn("Ⅰ. 개요", result.text)
-        self.assertFalse(any("30" in w for w in result.warnings))
+        self.assertIn("# 협조 사항", user)
+        self.assertNotIn("[기안문 구성]", backend.calls[0][0]["content"])  # 긴 지침은 넣지 않음
+        subs = {sub.heading: sub.bullets for s in rep.sections for sub in s.subs}
+        self.assertEqual(subs["목적"][0], "직무 역량을 향상하고자 함")              # 교정 반영
+        self.assertIn("2026. 3. 3.(화)", "".join(subs["목적"]))                    # 원문 숫자는 그대로
+        self.assertEqual(subs["추진 방향"], ["예상 질의를 미리 분석함"])             # 되풀이 제거
+        self.assertEqual(subs["세부 추진 내용"][1], "예산 금○○원을 투입함")          # 지어낸 금액은 비움
+        self.assertEqual(subs["협조 사항"], ["부서별 담당자를 지정함"])              # 끊긴 줄 제거
+        self.assertTrue(any("50,000,000" in w for w in result.warnings))
+        self.assertIn("Ⅱ. 추진 계획", result.text)
+        self.assertTrue(any("작년 감사" in t and "협조" not in t.split("Ⅲ")[-1].split("○")[-1] for t in partials))  # 쓰는 도중에도 보여 줌
+
+    def test_fill_without_headings(self):
+        from gongmun_ai.report_draft import fill, skeleton
+        rep, _ = skeleton("교육 계획")
+        fill(rep, "○ 첫째 내용임\n○ 둘째 내용임\n○ 셋째 내용임\n", per_sub=2)
+        self.assertEqual(rep.sections[0].subs[0].bullets, ["첫째 내용임", "둘째 내용임"])
+        self.assertEqual(rep.sections[0].subs[1].bullets, ["셋째 내용임"])
+
+    def test_weekday_and_new_numbers(self):
+        text, fixed = writer.fix_weekdays("2026. 10. 12.(화)~10. 29.(목)")
+        self.assertEqual(text, "2026. 10. 12.(월)~10. 29.(목)")
+        self.assertEqual(fixed, ["10. 12.(화→월)"])
+        out, gone = writer.blank_new_numbers("2026. 1. 5.(월) 09:00 회의, 30명", "2026년 대상 30명")
+        self.assertEqual(out, "○○ ○○ 회의, 30명")
+        self.assertEqual(gone, ["2026. 1. 5.", "09:00"])
 
 
 class CliTest(unittest.TestCase):

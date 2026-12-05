@@ -24,20 +24,20 @@ if exist "models\*.gguf" (
   echo [2/2] models 폴더에 이미 모델이 있어 내려받기를 건너뜁니다.
   goto done
 )
-echo [2/2] 무료 AI 모델 Qwen3 4B(약 2.5GB, Apache 2.0)를 내려받습니다.
-echo       메모리 8GB 이상 PC에 맞는 크기입니다. 10~30분 걸릴 수 있습니다.
-curl -fL --retry 3 -o "models\Qwen3-4B-Q4_K_M.gguf.part" https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf
+echo [2/2] 무료 AI 모델 Qwen3 1.7B(약 1.1GB, Apache 2.0)를 내려받습니다.
+echo       공공기관 저사양 PC에서도 1~2분 안에 초안을 쓰는 크기입니다. 5~15분 걸릴 수 있습니다.
+curl -fL --retry 3 -o "models\Qwen3-1.7B-Q4_K_M.gguf.part" https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf
 if errorlevel 1 (
-  del "models\Qwen3-4B-Q4_K_M.gguf.part" 2>nul
+  del "models\Qwen3-1.7B-Q4_K_M.gguf.part" 2>nul
   echo.
   echo 모델을 내려받지 못했습니다. 브라우저에서 아래 주소의 Q4_K_M .gguf 파일을 받아
   echo 이 프로그램의 models 폴더에 넣어 주세요.
-  echo   https://huggingface.co/Qwen/Qwen3-4B-GGUF
-  start "" https://huggingface.co/Qwen/Qwen3-4B-GGUF
+  echo   https://huggingface.co/unsloth/Qwen3-1.7B-GGUF
+  start "" https://huggingface.co/unsloth/Qwen3-1.7B-GGUF
   pause
   exit /b 1
 )
-move /y "models\Qwen3-4B-Q4_K_M.gguf.part" "models\Qwen3-4B-Q4_K_M.gguf" >nul
+move /y "models\Qwen3-1.7B-Q4_K_M.gguf.part" "models\Qwen3-1.7B-Q4_K_M.gguf" >nul
 
 :done
 echo.

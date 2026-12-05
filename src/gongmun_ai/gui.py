@@ -257,6 +257,8 @@ class App:
             self._after_status(f"AI 모델을 불러오지 못했습니다: {e}")
             return
         mode = "저사양 모드" if backend.low_spec else "일반 모드"
+        if backend.low_spec and path.stat().st_size > 2 * 1024 ** 3:
+            mode += ", 이 PC에는 1.7B 모델이 몇 배 빠릅니다: AI모델_받기.bat에서 1번"
         self._after_status(f"AI 지침을 미리 읽는 중입니다 ({mode})... 첫 초안이 빨라집니다.")
         try:
             backend.warm_up(writer.warm_up_text())
@@ -407,9 +409,15 @@ class App:
             chosen_kind, chosen_tone, prof = kind.get(), tone.get(), self._profile(profile)
             ref_copy, kb = list(refs), (self.kb if use_kb.get() else None)
 
+            def show_partial(text: str) -> None:
+                self._set(out, text)
+                notes.delete("1.0", "end")
+                notes.insert("end", "AI가 쓰는 대로 장별로 채우는 중입니다. 다 쓰면 교정과 확인할 점이 나옵니다.")
+
             def job(backend):
                 if chosen_kind == DOC_TYPES[0]:
-                    return writer.draft_report(backend, request, prof, ref_copy, kb)
+                    return writer.draft_report(backend, request, prof, ref_copy, kb,
+                                               on_partial=lambda t: self.root.after(0, show_partial, t))
                 return writer.draft(backend, request, prof, ref_copy, chosen_tone, kb)
 
             def done(pair):
