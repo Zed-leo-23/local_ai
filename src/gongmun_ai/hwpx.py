@@ -353,7 +353,11 @@ class HwpxWriter:
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d) / "doc.hwpx"
             tmp.write_bytes(data)
-            HwpxDocument.open(str(tmp)).save_to_path(str(path))
+            doc = HwpxDocument.open(str(tmp))
+            try:
+                doc.save_to_path(str(path))  # python-hwpx 6.x
+            except AttributeError:  # 7.0부터 save(path)로 합쳐짐(확장자로 형식을 고름)
+                doc.save(str(path))
         return path
 
 

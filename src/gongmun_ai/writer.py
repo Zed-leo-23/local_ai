@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import re
 from dataclasses import dataclass, field
 
+from . import report_draft
 from .gianmun import SCHEMA, Gianmun
-from .report import SCHEMA as REPORT_SCHEMA, Report
+from .report import Report
 from .knowledge import prompt_guide
 from .llm import Backend, clean_output, parse_json
 from .profiles import Profile
@@ -72,14 +74,96 @@ def fact_warnings(source: str, output: str) -> list[str]:
     return warnings
 
 
+def _allowed(key: str, src: dict[str, str]) -> bool:
+    """원문에 있는 숫자인지. '2026'(연도)이나 '10'(월)이 원문 날짜 '2026. 10. 12.' 안에 있어도 있는 것으로 본다."""
+    if key in src:
+        return True
+    if re.fullmatch(r"20\d{2}", key) and int(key) - _dt.date.today().year in (0, 1):
+        return True  # 올해·내년 연도만 쓴 것('2027년 계획')은 지어낸 사실로 보지 않는다(경고는 남음)
+    return any(key in re.findall(r"\d+", s) for s in src if "." in s or ":" in s)
+
+
+def blank_new_numbers(text: str, source: str) -> tuple[str, list[str]]:
+    """AI가 지어낸 숫자(원문에 없는 날짜·금액·인원)를 '○○'으로 바꾼다. (바꾼 글, 바꾼 숫자들)"""
+    src = _facts(source)
+    removed: list[str] = []
+
+    def repl(m: re.Match) -> str:
+        tok = m.group(0).rstrip(",")
+        key = tok.replace(",", "").lstrip("0") or "0"
+        if _allowed(key, src):
+            return m.group(0)
+        removed.append(tok)
+        return "○○" + m.group(0)[len(tok):]
+    out = _FACT.sub(repl, text)
+    # '○○(월)'처럼 날짜가 지워지고 남은 요일도 뗀다.
+    out = re.sub(r"○○\s?\([월화수목금토일]\)", "○○", out)
+    # 금액 표기 규칙이 붙인 한글 읽기('(금오천만원)')에도 지운 숫자가 남아 있으므로 뗀다.
+    out = re.sub(r"○○원\s?\(금[가-힣]+원\)", "○○원", out)
+    return out, removed
+
+
+_DAYS = "월화수목금토일"
+_DATED = re.compile(r"(?:(\d{4})\. )?(\d{1,2})\. (\d{1,2})\.\s?\(([월화수목금토일])\)")
+
+
+def fix_weekdays(text: str, default_year: int | None = None) -> tuple[str, list[str]]:
+    """'2026. 10. 12.(화)'처럼 틀린 요일을 달력에 맞게 고친다. 연도가 없으면 앞에 나온 연도를 쓴다."""
+    year = default_year or _dt.date.today().year
+    fixed: list[str] = []
+    out, last = [], 0
+    for m in _DATED.finditer(text):
+        if m.group(1):
+            year = int(m.group(1))
+        try:
+            day = _DAYS[_dt.date(year, int(m.group(2)), int(m.group(3))).weekday()]
+        except ValueError:
+            continue
+        if day != m.group(4):
+            start = m.start(4)
+            out.append(text[last:start] + day)
+            last = m.end(4)
+            fixed.append(f"{m.group(2)}. {m.group(3)}.({m.group(4)}→{day})")
+    out.append(text[last:])
+    return "".join(out), fixed
+
+
+def _year_in(text: str) -> int | None:
+    m = re.search(r"(20\d{2})\s*(?:년|\.)", text)
+    return int(m.group(1)) if m else None
+
+
+class _Guard:
+    """AI가 쓴 글마다 지어낸 숫자를 지우고 요일을 고치며, 무엇을 고쳤는지 모은다."""
+
+    def __init__(self, source: str):
+        self.source, self.year = source, _year_in(source)
+        self.blanked: list[str] = []
+        self.weekdays: list[str] = []
+
+    def __call__(self, t: str) -> str:
+        t = autofix(t, official=False)[0]
+        t, days = fix_weekdays(t, self.year)
+        t, gone = blank_new_numbers(t, self.source)
+        self.weekdays += days
+        self.blanked += gone
+        return t
+
+    def warnings(self) -> list[str]:
+        out = []
+        if self.blanked:
+            out.append("요청·참고 문서에 없던 숫자를 ○○으로 비웠습니다(직접 채우세요): "
+                       + ", ".join(dict.fromkeys(self.blanked)))
+        if self.weekdays:
+            out.append("틀린 요일을 달력에 맞게 고쳤습니다: " + ", ".join(self.weekdays))
+        return out
+
+
 # ---------------------------------------------------------------- 작업
-
-REPORT_GUIDE = ("principles", "structure")
-
 
 def warm_up_text() -> str:
     """보고서 초안의 고정 지침(시스템 메시지 앞부분). 모델을 불러올 때 미리 읽혀 두면 첫 초안이 빨라진다."""
-    return SYSTEM + "\n\n" + prompt_guide(REPORT_GUIDE)
+    return report_draft.SYSTEM
 
 
 def _messages(user: str, profile: Profile | None,
@@ -102,11 +186,12 @@ def _with_knowledge(request: str, references: list[tuple[str, str]] | None, kb,
     return refs, kb.style_hints()
 
 
-def _reference_block(references: list[tuple[str, str]], low_spec: bool = False) -> str:
+def _reference_block(references: list[tuple[str, str]], low_spec: bool = False,
+                     total: int = MAX_REFERENCE_CHARS) -> str:
     """참고 문서를 프롬프트에 넣을 만큼 잘라 붙인다. 저사양 PC는 AI가 읽는 데도 시간이 걸려 절반만 넣는다."""
     if not references:
         return ""
-    budget = (MAX_REFERENCE_CHARS // 2 if low_spec else MAX_REFERENCE_CHARS) // len(references)
+    budget = (total // 2 if low_spec else total) // len(references)
     return "\n\n[참고 문서]\n" + "\n\n".join(f"<{name}>\n{body[:budget]}" for name, body in references)
 
 
@@ -161,41 +246,61 @@ def draft(backend: Backend, request: str, profile: Profile | None = None,
         "- 참고 문서에 없는 숫자는 쓰지 말고 '○○'으로 비워 두세요."
     )
     out = backend.chat(_messages(prompt, profile, ("principles", "structure", "words"), learned),
-                       json_schema=SCHEMA, max_tokens=1500, temperature=0.4)
+                       json_schema=SCHEMA, max_tokens=1200 if low else 1500, temperature=0.4)
     doc = Gianmun.from_dict(parse_json(out))
-    doc.map_text(lambda t: autofix(t, official=False)[0])
-
     source = request + "\n" + "\n".join(body for _, body in references)
+    guard = _Guard(source)
+    doc.map_text(guard)
+
     result = _finish(source, doc.render(), profile, official=True, facts=doc.content())
+    result.warnings[:0] = guard.warnings()
     return doc, result
 
 
+REPORT_REFERENCE_CHARS = 1200  # 보고서 초안의 참고자료 총량(저사양은 절반)
+
+
 def draft_report(backend: Backend, request: str, profile: Profile | None = None,
-                 references: list[tuple[str, str]] | None = None, kb=None) -> tuple[Report, Result]:
-    """붙임용 보고서(표지 + Ⅰ·Ⅱ·Ⅲ 장) 초안."""
+                 references: list[tuple[str, str]] | None = None, kb=None,
+                 on_partial=None) -> tuple[Report, Result]:
+    """붙임용 보고서(표지 + Ⅰ·Ⅱ·Ⅲ 장) 초안.
+
+    표지·장·절·표는 보고서 종류별 틀로 프로그램이 만들고, AI는 절마다 ○ 항목 몇 줄만 쓴다.
+    on_partial(미리보기 글)을 주면 AI가 한 줄 쓸 때마다 그때까지의 보고서를 보여 준다."""
     low = getattr(backend, "low_spec", False)
-    references, learned = _with_knowledge(request, references, kb, low)
-    prompt = (
-        f"다음 요청에 맞는 보고서 내용을 JSON으로 작성하세요.\n[요청]\n{request}{_reference_block(references, low)}\n\n"
-        "작성 방법:\n"
-        "- title: 표지에 들어갈 보고서 제목(예: '2026년 ○○ 추진 계획')\n"
-        "- summary: 표지 요약 상자 2~3줄. 첫 줄은 '~ 보고임.'으로 끝내고, 다음 줄은 '기간: ~', '대상: ~'처럼 쓴다\n"
-        "- sections: 3개 장(예: 개요, 추진 계획, 행정 사항). 장마다 subs(절) 1~2개\n"
-        "- subs: heading은 짧은 소제목이며 다른 절과 겹치지 않게 쓴다. items는 ○ 항목으로 한 줄씩 짧게 쓰고, "
-        "'- '로 시작하면 하위 항목, '※'로 시작하면 참고 사항이 된다\n"
-        "- 분량: 절마다 items 2~4개, 각 항목은 40자 안팎. 같은 문장을 되풀이하지 않는다\n"
-        "- table: 일정·인원·예산처럼 여러 줄을 견줄 때만 보고서 전체에 하나 채우고, 아니면 모두 빈 값\n"
-        "- 모든 문장은 '~함', '~임', '~할 계획임'처럼 명사형으로 끝낸다('~합니다' 금지)\n"
-        "- 장·절 번호(Ⅰ, 1.)는 쓰지 마세요. 서식은 프로그램이 붙입니다\n"
-        "- 참고 문서에 없는 숫자·인명은 쓰지 말고 '○○'으로 비워 두세요."
-    )
-    out = backend.chat(_messages(prompt, profile, REPORT_GUIDE, learned),
-                       json_schema=REPORT_SCHEMA, max_tokens=2500, temperature=0.4)
-    rep = Report.from_dict(parse_json(out))
-    rep.merge_duplicate_headings()
-    rep.drop_trivial_tables()
+    per_sub = 2 if low else 3
+    references, _ = _with_knowledge(request, references, kb, low)
+    rep, _template = report_draft.skeleton(request)
+    prompt = report_draft.user_prompt(
+        request, rep, per_sub, _reference_block(references, low, REPORT_REFERENCE_CHARS))
+    system = report_draft.SYSTEM + (f"\n\n{profile.to_prompt()}" if profile else "")
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+
+    lines_seen = [0]
+
+    def partial(text: str) -> None:
+        n = text.count("\n")
+        if n != lines_seen[0]:
+            lines_seen[0] = n
+            on_partial(report_draft.fill(rep, text, per_sub, finished=False).to_text())
+
+    if on_partial is not None:
+        backend.on_text = partial
+    try:
+        out = backend.chat(messages, max_tokens=(per_sub + 1) * 5 * 30, temperature=0.3)
+    finally:
+        if on_partial is not None:
+            backend.on_text = None
+    report_draft.fill(rep, clean_output(out), per_sub)
     rep.map_text(lambda t: autofix(t, official=False)[0])
 
     source = request + "\n" + "\n".join(body for _, body in references)
+    guard = _Guard(source)
+    for s in rep.sections:
+        for sub in s.subs:
+            sub.bullets = [guard(b) for b in sub.bullets]  # autofix를 한 번 더 해도 결과는 같다
     result = _finish(source, rep.to_text(), profile, official=False, facts=rep.content())
+    result.warnings[:0] = guard.warnings()
+    if not any(sub.bullets for s in rep.sections for sub in s.subs):
+        result.warnings.insert(0, "AI가 내용을 쓰지 못했습니다. 요청을 조금 더 구체적으로 써 주세요.")
     return rep, result
