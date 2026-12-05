@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
 APP = DIST / "공문서AI"
 ZIP = DIST / "GongmunAI_windows.zip"  # GitHub 릴리스는 첨부 파일 이름의 한글을 지우므로 영문으로
+FULL_ZIP = DIST / "GongmunAI_windows_with_model.zip"  # 저사양용 모델까지 넣은 것: 풀기만 하면 AI까지 바로 씀
 
 
 def build_exe() -> None:
@@ -90,8 +91,23 @@ def make_zip() -> None:
     print(f"{ZIP.name}: {ZIP.stat().st_size / 1e6:.1f} MB")
 
 
+def make_full_zip() -> None:
+    """환경변수 BUNDLE_MODEL의 모델(저사양용 1.7B)을 models 폴더에 넣은 ZIP도 만든다.
+    인터넷이 안 되는 업무 PC에 그대로 전달해 쓰는 용도. 모델은 이미 압축된 형식이라 압축하지 않고 담는다."""
+    model = Path(os.environ.get("BUNDLE_MODEL", ""))
+    if not model.is_file():
+        return
+    FULL_ZIP.unlink(missing_ok=True)
+    with zipfile.ZipFile(FULL_ZIP, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for f in sorted(APP.rglob("*")):
+            z.write(f, f.relative_to(DIST))
+        z.write(model, Path(APP.name) / "models" / model.name, compress_type=zipfile.ZIP_STORED)
+    print(f"{FULL_ZIP.name}: {FULL_ZIP.stat().st_size / 1e6:.1f} MB")
+
+
 if __name__ == "__main__":
     build_exe()
     assemble()
     self_test()
     make_zip()
+    make_full_zip()
